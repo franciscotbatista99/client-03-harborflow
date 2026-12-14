@@ -1,8 +1,8 @@
 ﻿from __future__ import annotations
 from typing import Any
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, File, UploadFile
 from pydantic import BaseModel, Field
-from harborflow import rules
+from harborflow import rules, importer
 from harborflow.storage import HarborFlowStore
 
 class OrdersImportRequest(BaseModel):
@@ -19,7 +19,11 @@ class DecisionRequest(BaseModel):
     decision: str = Field(..., pattern="^(approved|rejected)$")
     reason: str = Field(..., min_length=1)
 
-def create_app(db_path: str | None = None) -> FastAPI:
+def create_app(
+    db_path: str | None = None,
+    seed_dir: str | None = None,
+    verify_seed_checksums: bool = True,
+) -> FastAPI:
     app = FastAPI(title="HarborFlow Exception Management", version="1.0.0")
     store = HarborFlowStore(db_path=db_path)
     app.state.store = store
@@ -27,6 +31,24 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok", "rule_version": rules.RULE_VERSION}
+
+    @app.post("/api/v1/import/orders/file")
+    async def import_orders_file(file: UploadFile = File(...)) -> dict[str, Any]:
+        try:
+            text = (await file.read()).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(status_code=400, detail="CSV file must be valid UTF-8") from exc
+        orders = importer.parse_orders_csv_text(text)
+        return import_orders(OrdersImportRequest(orders=orders))
+
+    @app.post("/api/v1/import/events/file")
+    async def import_events_file(file: UploadFile = File(...)) -> dict[str, Any]:
+        try:
+            text = (await file.read()).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(status_code=400, detail="JSONL file must be valid UTF-8") from exc
+        events = importer.parse_events_jsonl_text(text)
+        return import_events(EventsImportRequest(events=events))
 
     @app.post("/api/v1/import/orders")
     def import_orders(payload: OrdersImportRequest) -> dict[str, Any]:
@@ -61,6 +83,34 @@ def create_app(db_path: str | None = None) -> FastAPI:
             else:
                 rejected.append({"index": idx, "code": outcome})
         return {"accepted": accepted, "duplicates": duplicates, "rejected": rejected}
+
+    def import_files(
+        orders_path: str | None = None,
+        events_paths: list[str] | None = None,
+        verify_dir: str | None = None,
+    ) -> dict[str, Any]:
+        if verify_dir is not None:
+            importer.verify_checksums(verify_dir)
+        summary: dict[str, Any] = {}
+        if orders_path is not None:
+            orders = importer.parse_orders_csv(orders_path)
+            summary["orders"] = import_orders(OrdersImportRequest(orders=orders))
+        if events_paths:
+            summary["events"] = {}
+            for file_path in events_paths:
+                file_name, events = importer.parse_events_jsonl(file_path)
+                summary["events"][file_name] = import_events(EventsImportRequest(events=events))
+        return summary
+
+    app.state.import_files = import_files
+
+    if seed_dir is not None:
+        orders_file, events_files = importer.resolve_seed_files(seed_dir)
+        import_files(
+            orders_path=orders_file,
+            events_paths=events_files,
+            verify_dir=seed_dir if verify_seed_checksums else None,
+        )
 
     @app.get("/api/v1/orders")
     def get_orders(customer_id: str = Query(..., min_length=1)) -> dict[str, Any]:
